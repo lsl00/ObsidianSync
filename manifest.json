@@ -1,0 +1,9 @@
+{
+  "id": "webdav-vault-sync",
+  "name": "webdav sync",
+  "version": "0.1.0",
+  "minAppVersion": "1.13.0",
+  "description": "Sync notes and attachments with a WebDAV folder.",
+  "author": "lishuliang",
+  "isDesktopOnly": true
+}

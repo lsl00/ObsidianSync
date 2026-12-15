@@ -1,0 +1,20 @@
+.webdav-sync-diff {
+  max-height: 45vh;
+  overflow: auto;
+  white-space: pre;
+  font-family: var(--font-monospace);
+}
+
+.webdav-sync-diff span {
+  display: block;
+  width: max-content;
+  min-width: 100%;
+}
+
+.webdav-sync-added {
+  background: color-mix(in srgb, var(--color-green) 17%, transparent);
+}
+
+.webdav-sync-removed {
+  background: color-mix(in srgb, var(--color-red) 17%, transparent);
+}
