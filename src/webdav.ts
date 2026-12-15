@@ -4,10 +4,12 @@ import { desktopRequest, type DesktopNet, type HttpResponse } from "./desktop-ht
 declare const require: (name: "electron") => { remote?: { net?: DesktopNet } };
 
 const DAV = "DAV:";
-const properties = '<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/></d:prop></d:propfind>';
+const properties = '<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/><d:getlastmodified/><d:getcontentlength/></d:prop></d:propfind>';
 
 export interface RemoteFile {
   etag?: string;
+  mtime?: number;
+  size?: number;
 }
 
 export interface RemoteContent extends RemoteFile {
@@ -55,6 +57,24 @@ export function storagePath(value: string): string {
 function strong(value: string | null | undefined): string | undefined {
   const tag = value?.trim();
   return tag && /^"[^"\u0000-\u0020\u007f]*"$/.test(tag) ? tag : undefined;
+}
+
+function mtime(value: string | null | undefined): number | undefined {
+  const time = Date.parse(value?.trim() ?? "");
+  return Number.isFinite(time) ? time : undefined;
+}
+
+function size(value: string | null | undefined): number | undefined {
+  const length = value?.trim();
+  if (!length || !/^\d+$/.test(length)) return;
+  const bytes = Number(length);
+  return Number.isSafeInteger(bytes) ? bytes : undefined;
+}
+
+export function sameRemoteMetadata(current: RemoteFile, previous: RemoteFile): boolean {
+  if (current.etag && previous.etag) return current.etag === previous.etag;
+  return current.mtime !== undefined && current.size !== undefined
+    && current.mtime === previous.mtime && current.size === previous.size;
 }
 
 function child(node: Element, name: string): Element | undefined {
@@ -113,6 +133,7 @@ export class WebDav {
       });
       return {
         status: response.status, etag: response.headers.get("etag"),
+        lastModified: response.headers.get("last-modified"), contentLength: response.headers.get("content-length"),
         text: () => response.text(), arrayBuffer: () => response.arrayBuffer(),
       };
     } catch (error) {
@@ -185,7 +206,8 @@ export class WebDav {
         .filter(element => element.namespaceURI === DAV && element.localName === "propstat" && status(element) === 200)
         .map(element => child(element, "prop"))
         .filter((prop): prop is Element => prop !== undefined);
-      const type = props.map(prop => child(prop, "resourcetype")).find(Boolean);
+      const property = (name: string) => props.map(prop => child(prop, name)).find(Boolean);
+      const type = property("resourcetype");
       if (!type) throw new Error(`WebDAV 缺少资源类型（${requested || "根目录"}）。`);
 
       let path = requested;
@@ -194,12 +216,15 @@ export class WebDav {
         if (name.includes("/") || name.includes("\\")) throw new Error("WebDAV 返回了无效的文件名。");
         path = requested ? requested + "/" + name : name;
       }
-      const tag = props.map(prop => child(prop, "getetag")).find(Boolean);
       if (result.has(path)) throw new Error(`WebDAV 重复返回路径（${path}）。`);
-      const value = tag?.textContent?.trim();
+      const value = property("getetag")?.textContent?.trim();
       // Some WebDAV servers omit the quotes in PROPFIND but send them in HTTP headers.
       const etag = strong(value) ?? (value && /^[A-Za-z0-9._:-]+$/.test(value) ? '"' + value + '"' : undefined);
-      result.set(path, { path, folder: Boolean(child(type, "collection")), etag });
+      result.set(path, {
+        path, folder: Boolean(child(type, "collection")), etag,
+        mtime: mtime(property("getlastmodified")?.textContent),
+        size: size(property("getcontentlength")?.textContent),
+      });
     }
     return result;
   }
@@ -221,13 +246,25 @@ export class WebDav {
     if (response.status !== 404) throw new Changed(`无法确认远端文件已删除（${path}，HTTP ${response.status}）。`);
   }
 
-  async get(path: string, etag?: string): Promise<RemoteContent> {
-    const condition = this.requireConditionalWrites ? etag : undefined;
-    const response = await this.request("GET", path, condition ? { "If-Match": condition } : {});
-    return this.downloadedContent(response, path, etag);
+  async stat(path: string): Promise<RemoteFile> {
+    const response = await this.request("HEAD", path);
+    if (response.status === 405 || response.status === 501) {
+      const metadata = await this.find(path, "0", this.root, false);
+      const entry = (await this.readEntries(metadata, path, this.root)).get(path);
+      if (!entry || entry.folder) throw new Changed(`无法确认远端文件状态（${path}）`);
+      return entry;
+    }
+    this.expect(response, [200], "HEAD", path);
+    return { etag: strong(response.etag), mtime: mtime(response.lastModified), size: size(response.contentLength) };
   }
 
-  async getIfChanged(path: string, previousEtag: string, listedEtag?: string): Promise<RemoteContent | undefined> {
+  async get(path: string, listed?: RemoteFile): Promise<RemoteContent> {
+    const condition = this.requireConditionalWrites ? listed?.etag : undefined;
+    const response = await this.request("GET", path, condition ? { "If-Match": condition } : {});
+    return this.downloadedContent(response, path, listed);
+  }
+
+  async getIfChanged(path: string, previousEtag: string, listed?: RemoteFile): Promise<RemoteContent | undefined> {
     const response = await this.request("GET", path, { "If-None-Match": previousEtag });
     if (response.status === 304) {
       // If-None-Match uses weak comparison, so confirm the server still reports the same strong tag.
@@ -237,24 +274,32 @@ export class WebDav {
         const metadata = await this.request("HEAD", path);
         if (metadata.status === 200 && strong(metadata.etag) === previousEtag) return;
       }
-      return this.get(path, listedEtag);
+      return this.get(path, listed);
     }
-    return this.downloadedContent(response, path, listedEtag);
+    return this.downloadedContent(response, path, listed);
   }
 
-  private async downloadedContent(response: HttpResponse, path: string, listedEtag?: string): Promise<RemoteContent> {
-    const content = await this.readContent(response, path, this.requireConditionalWrites ? listedEtag : undefined);
-    if (content.etag || !listedEtag) return content;
+  private async downloadedContent(response: HttpResponse, path: string, listed?: RemoteFile): Promise<RemoteContent> {
+    const content = await this.readContent(response, path, this.requireConditionalWrites ? listed?.etag : undefined);
+    if (!listed || (content.etag || !listed.etag) && (content.mtime !== undefined || listed.mtime === undefined)) {
+      return content;
+    }
 
-    // A directory tag can identify these bytes only if the resource still reports it after the GET.
+    // Tie listing-only validators to a fresh read before storing them in the baseline.
     const metadata = await this.find(path, "0", this.root, false);
     if (metadata.status === 404) throw new Changed(`远端文件在下载期间已删除（${path}）`);
     if (metadata.status !== 207) return content;
     const entry = (await this.readEntries(metadata, path, this.root)).get(path);
-    if (entry?.folder || (entry?.etag && entry.etag !== listedEtag)) {
+    if (!entry || entry.folder || (entry.size !== undefined && entry.size !== content.size)) {
       throw new Changed(`远端文件在下载期间已改变（${path}）`);
     }
-    return { ...content, etag: entry?.etag };
+    if (!sameRemoteMetadata(entry, listed)) {
+      const comparable = (entry.etag && listed.etag)
+        || (entry.mtime !== undefined && listed.mtime !== undefined && entry.size !== undefined && listed.size !== undefined);
+      if (comparable) throw new Changed(`远端文件在下载期间已改变（${path}）`);
+      return content;
+    }
+    return { ...content, etag: content.etag ?? entry.etag, mtime: content.mtime ?? entry.mtime };
   }
 
   async getIfExists(path: string): Promise<RemoteContent | undefined> {
@@ -267,7 +312,8 @@ export class WebDav {
     this.expect(response, [200], "GET", path);
     const observed = strong(response.etag);
     if (etag && observed !== etag) throw new Changed(`远端 ETag 已改变（${path}）`);
-    return { bytes: await response.arrayBuffer(), etag: observed };
+    const bytes = await response.arrayBuffer();
+    return { bytes, etag: observed, mtime: mtime(response.lastModified), size: bytes.byteLength };
   }
 
   private async makeFolder(path: string, base = this.root): Promise<void> {
@@ -346,7 +392,7 @@ export class WebDav {
     this.expect(await this.request("DELETE", path, headers), [200, 204], "DELETE", path);
   }
 
-  async put(path: string, bytes: ArrayBuffer, existing?: RemoteFile, beforeWrite?: () => void): Promise<string | undefined> {
+  async put(path: string, bytes: ArrayBuffer, existing?: RemoteFile, beforeWrite?: () => void): Promise<RemoteFile> {
     const headers: Record<string, string> = { "Content-Type": "application/octet-stream" };
     if (this.requireConditionalWrites) {
       if (existing) {
@@ -362,7 +408,7 @@ export class WebDav {
     beforeWrite?.();
     const response = await this.request("PUT", path, headers, bytes);
     this.expect(response, [200, 201, 204], "PUT", path);
-    return strong(response.etag);
+    return { etag: strong(response.etag), mtime: mtime(response.lastModified), size: bytes.byteLength };
   }
 }
 

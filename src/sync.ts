@@ -1,9 +1,33 @@
 import { TextFileView, TFile, TFolder, type App, type Workspace } from "obsidian";
-import { Changed, parent, parts, type RemoteFile, type WebDav } from "./webdav";
+import { Changed, parent, parts, sameRemoteMetadata, type RemoteFile, type WebDav } from "./webdav";
 
-export interface Baseline {
+interface LocalStamp {
+  mtime: number;
+  ctime: number;
+  size: number;
+}
+
+export interface Baseline extends RemoteFile {
   hash: string;
-  etag?: string;
+  local?: LocalStamp;
+}
+
+export class LocalChanges {
+  private readonly dirty = new WeakMap<TFile, symbol>();
+
+  mark(file: TFile): void {
+    this.dirty.set(file, Symbol());
+  }
+
+  revision(file: TFile): symbol | undefined {
+    return this.dirty.get(file);
+  }
+
+  acknowledge(checked: ReadonlyMap<TFile, symbol>): void {
+    for (const [file, revision] of checked) {
+      if (this.dirty.get(file) === revision) this.dirty.delete(file);
+    }
+  }
 }
 
 export interface PendingDeletion {
@@ -24,6 +48,7 @@ export type Decision =
 
 export interface Result {
   baseline: Record<string, Baseline>;
+  checked: Map<TFile, symbol>;
   uploaded: number;
   downloaded: number;
   conflicts: PendingConflict[];
@@ -33,11 +58,24 @@ export interface Result {
   errors: string[];
 }
 
-interface Content extends Baseline {
+interface Content {
+  hash: string;
   bytes: ArrayBuffer;
 }
 
-const workerCount = 4;
+interface LocalContent extends Content {
+  stamp?: LocalStamp;
+  revision?: symbol;
+}
+
+interface SyncOptions {
+  decision?: Decision;
+  full?: boolean;
+  changes?: LocalChanges;
+}
+
+const directoryWorkers = 10;
+const fileWorkers = 4;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -62,20 +100,49 @@ async function digest(bytes: BufferSource): Promise<string> {
   return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
-async function parallel<T>(items: T[], run: (item: T) => Promise<void>): Promise<void> {
+async function parallel<T>(items: T[], concurrency: number, run: (item: T) => Promise<void>): Promise<void> {
   let index = 0;
-  await Promise.all(Array.from({ length: Math.min(items.length, workerCount) }, async () => {
+  await Promise.all(Array.from({ length: Math.min(items.length, concurrency) }, async () => {
     while (index < items.length) await run(items[index++]);
   }));
 }
 
+function sameStamp(a?: LocalStamp, b?: LocalStamp): boolean {
+  return a?.mtime === b?.mtime && a?.ctime === b?.ctime && a?.size === b?.size;
+}
+
+function snapshot(file: TFile): LocalStamp | undefined {
+  const { mtime, ctime, size } = file.stat;
+  if (mtime > 0 && Number.isFinite(mtime) && Number.isFinite(ctime) && Number.isSafeInteger(size) && size >= 0) {
+    return { mtime, ctime, size };
+  }
+}
+
 export async function sync({ vault, workspace }: App, remote: WebDav, previous: Record<string, Baseline>,
-  active: () => void, decision?: Decision): Promise<Result> {
+  active: () => void, { decision, full, changes = new LocalChanges() }: SyncOptions = {}): Promise<Result> {
   const result: Result = {
-    baseline: Object.create(null) as Record<string, Baseline>,
+    baseline: previous,
+    checked: new Map(),
     uploaded: 0, downloaded: 0, conflicts: [], retainedEdits: [], deletions: [], resolved: [], errors: [],
   };
-  Object.assign(result.baseline, previous);
+
+  function editBaseline(): Record<string, Baseline> {
+    if (result.baseline === previous) result.baseline = Object.assign(Object.create(null), previous);
+    return result.baseline;
+  }
+
+  function clearBaseline(path: string): void {
+    if (Object.prototype.hasOwnProperty.call(previous, path)) delete editBaseline()[path];
+  }
+
+  function accept(path: string, hash: string, remoteFile: RemoteFile, file: TFile, local: Pick<LocalContent, "stamp" | "revision">): void {
+    const { etag, mtime, size } = remoteFile;
+    const old = previous[path];
+    if (hash !== old?.hash || etag !== old?.etag || mtime !== old?.mtime || size !== old?.size || !sameStamp(old?.local, local.stamp)) {
+      editBaseline()[path] = { hash, etag, mtime, size, local: local.stamp };
+    }
+    if (local.revision) result.checked.set(file, local.revision);
+  }
 
   const visible = (path: string) => path !== vault.configDir && !path.startsWith(vault.configDir + "/")
     && !path.split("/").some(part => part.startsWith("."));
@@ -84,6 +151,7 @@ export async function sync({ vault, workspace }: App, remote: WebDav, previous: 
   const blocked = new Set<string>();
   const pathKey = (path: string) => path.normalize("NFC").toLowerCase();
   function isBlocked(path: string): boolean {
+    if (!blocked.size) return false;
     for (let key = pathKey(path); key; key = parent(key)) {
       if (blocked.has(key)) return true;
     }
@@ -121,22 +189,21 @@ export async function sync({ vault, workspace }: App, remote: WebDav, previous: 
   while (folders.length) {
     const next: string[] = [];
     // Finish enumeration before any operation can interpret an absent file as deleted.
-    const listings: Awaited<ReturnType<WebDav["list"]>>[] = [];
     const failures: unknown[] = [];
-    await parallel(folders, async folder => {
+    await parallel(folders, directoryWorkers, async folder => {
       try {
         active();
-        if (!isBlocked(folder)) listings.push(await remote.list(folder));
+        if (isBlocked(folder)) return;
+        for (const entry of await remote.list(folder)) {
+          if (!visible(entry.path) || !record(entry.path, entry.folder)) continue;
+          if (entry.folder) next.push(entry.path);
+          else remoteFiles.set(entry.path, entry);
+        }
       } catch (error) {
         failures.push(error);
       }
     });
     if (failures.length) throw failures[0];
-    for (const entry of listings.flat()) {
-      if (!visible(entry.path) || !record(entry.path, entry.folder)) continue;
-      if (entry.folder) next.push(entry.path);
-      else remoteFiles.set(entry.path, entry);
-    }
     folders = next;
   }
   active();
@@ -159,33 +226,50 @@ export async function sync({ vault, workspace }: App, remote: WebDav, previous: 
     if (vault.getFileByPath(path) !== file) throw new Changed("本机路径已改变，请重试。");
   }
 
-  async function read(file: TFile, path: string): Promise<Content> {
+  function checkLocalVersion(file: TFile, path: string, local: LocalContent): void {
     checkLocalPath(file, path);
-    const bytes = await vault.readBinary(file);
-    const hash = await digest(bytes);
-    checkLocalPath(file, path);
-    return { bytes, hash };
+    if (changes.revision(file) !== local.revision || (local.stamp && !sameStamp(file.stat, local.stamp))) {
+      throw new Changed("本机文件在同步期间已修改，请重试。");
+    }
   }
 
-  async function download(path: string, entry?: RemoteFile): Promise<Content> {
+  async function read(file: TFile, path: string): Promise<LocalContent> {
+    checkLocalPath(file, path);
+    const stamp = snapshot(file);
+    const revision = changes.revision(file);
+    const bytes = await vault.readBinary(file);
+    const hash = await digest(bytes);
+    const content = { bytes, hash, stamp, revision };
+    checkLocalVersion(file, path, content);
+    if (stamp?.size === 0 && bytes.byteLength > 0) return { ...content, stamp: undefined };
+    if (stamp && stamp.size !== bytes.byteLength) throw new Changed("本机文件大小已改变，请重试。");
+    return content;
+  }
+
+  async function download(path: string, entry?: RemoteFile): Promise<Content & RemoteFile> {
     active();
-    const data = await remote.get(path, entry?.etag);
+    const data = await remote.get(path, entry);
     return { ...data, hash: await digest(data.bytes) };
   }
 
-  async function upload(path: string, content: Content, entry?: RemoteFile, file?: TFile): Promise<Baseline> {
+  async function upload(path: string, file: TFile, content: LocalContent, entry?: RemoteFile): Promise<void> {
     active();
-    const etag = await remote.put(path, content.bytes, entry, file && (() => {
-      checkLocalPath(file, path);
+    let written = await remote.put(path, content.bytes, entry, () => {
+      checkLocalVersion(file, path, content);
       checkEditor(workspace, file);
-    }));
-    if (etag) return { hash: content.hash, etag };
-    const observed = await download(path);
-    if (observed.hash !== content.hash) throw new Changed("上传后远端内容已改变，请重试。");
-    return { hash: content.hash, etag: observed.etag };
+    });
+    if (written.mtime === undefined) {
+      const observed = await remote.stat(path);
+      if ((observed.size !== undefined && observed.size !== content.bytes.byteLength)
+        || (written.etag && observed.etag && written.etag !== observed.etag)) {
+        throw new Changed("上传后远端内容已改变，请重试。");
+      }
+      written = { ...observed, etag: written.etag ?? observed.etag, size: observed.size ?? written.size };
+    }
+    accept(path, content.hash, written, file, content);
   }
 
-  async function applyLocal(path: string, content: Content, old?: { file: TFile; content: Content }): Promise<void> {
+  async function applyLocal(path: string, content: Content & RemoteFile, old?: { file: TFile; content: LocalContent }): Promise<void> {
     active();
     if (!old) {
       await ensureLocalFolder(parent(path));
@@ -205,7 +289,7 @@ export async function sync({ vault, workspace }: App, remote: WebDav, previous: 
           if (current !== expected) {
             throw new Changed("笔记在同步期间已修改，请重试。");
           }
-          checkLocalPath(old.file, path);
+          checkLocalVersion(old.file, path, old.content);
           checkEditor(workspace, old.file);
           return replacement;
         });
@@ -220,7 +304,10 @@ export async function sync({ vault, workspace }: App, remote: WebDav, previous: 
       }
     }
     const saved = vault.getFileByPath(path);
-    if (!saved || (await read(saved, path)).hash !== content.hash) throw new Changed("本机文件在写入后已改变，请重试。");
+    if (!saved) throw new Changed("本机文件在写入后已改变，请重试。");
+    const validated = await read(saved, path);
+    if (validated.hash !== content.hash) throw new Changed("本机文件在写入后已改变，请重试。");
+    accept(path, content.hash, content, saved, validated);
   }
 
   async function ensureRemoteCopy(path: string, content: Content): Promise<void> {
@@ -231,15 +318,15 @@ export async function sync({ vault, workspace }: App, remote: WebDav, previous: 
         return;
       }
     }
-    try {
-      await upload(path, content);
-      result.uploaded++;
-    } catch (error) {
+    active();
+    const created = await remote.put(path, content.bytes).then(() => true, error => {
       if (!(error instanceof Changed)) throw error;
-      if ((await download(path)).hash !== content.hash) {
-        throw new Error(`回收区路径上已有不同内容（${path}）。`);
-      }
+      return false;
+    });
+    if ((await download(path)).hash !== content.hash) {
+      throw new Error(`回收区路径上已有不同内容（${path}）。`);
     }
+    if (created) result.uploaded++;
   }
 
   async function handle(path: string): Promise<void> {
@@ -248,26 +335,36 @@ export async function sync({ vault, workspace }: App, remote: WebDav, previous: 
     const base = previous[path];
     if (!file && !entry) {
       if (decision) throw new Changed("两端文件已不存在，请重新同步。");
-      delete result.baseline[path];
+      clearBaseline(path);
       return;
     }
 
-    const local = file && await read(file, path);
-    if (!decision && file && local && entry && local.hash === base?.hash && entry.etag && entry.etag === base.etag) return;
+    const remoteUnchanged = !!(entry && base && sameRemoteMetadata(entry, base));
+    const localUnchanged = !full && !decision && !!(file && base?.local &&
+      !changes.revision(file) && sameStamp(file.stat, base.local));
+    if (localUnchanged && remoteUnchanged) return;
 
-    const remoteUnchanged = Boolean(entry?.etag && entry.etag === base?.etag);
-    let downloaded: Content | undefined;
-    if (entry && (decision || !remoteUnchanged)) {
-      if (!decision && base?.etag) {
+    let local = file && !localUnchanged ? await read(file, path) : undefined;
+    let downloaded: (Content & RemoteFile) | undefined;
+    const needsStrictTag = remote.requireConditionalWrites && local && local.hash !== base?.hash && !entry?.etag && !base?.etag;
+    if (entry && (full || decision || !remoteUnchanged || needsStrictTag)) {
+      if (!full && !decision && base?.etag) {
         active();
-        const data = await remote.getIfChanged(path, base.etag, entry.etag);
+        const data = await remote.getIfChanged(path, base.etag, entry);
         if (data) downloaded = { ...data, hash: await digest(data.bytes) };
       } else {
         downloaded = await download(path, entry);
       }
     }
+    // A conditional read can confirm the previous representation even if listing metadata disagrees.
+    let observedRemote = downloaded ?? entry;
+    if (!downloaded && entry && base?.etag && entry.etag !== base.etag) {
+      observedRemote = entry.etag ? { etag: base.etag } : { ...entry, etag: base.etag };
+    }
     const remoteHash = entry && (downloaded?.hash ?? base?.hash);
-    const remoteEtag = downloaded ? downloaded.etag : base?.etag;
+    // Re-read a presumed unchanged local file before applying remote content.
+    if (file && !local && downloaded && downloaded.hash !== base?.hash) local = await read(file, path);
+    const localHash = file && (local?.hash ?? base?.hash);
 
     if (decision && "localHash" in decision && (!local || !entry || local.hash !== decision.localHash
       || remoteHash !== decision.remoteHash)) throw new Changed("两端内容已经变化，请重新同步后再选择。");
@@ -276,8 +373,8 @@ export async function sync({ vault, workspace }: App, remote: WebDav, previous: 
       throw new Changed("删除状态已经变化，请重新同步后再选择。");
     }
 
-    if (!file || !local || !entry) {
-      const hash = local?.hash ?? remoteHash!;
+    if (!file || !entry) {
+      const hash = localHash ?? remoteHash!;
       const missing = file ? "remote" : "local";
       if (hash === base?.hash) {
         const request = { path, missing, hash } as const;
@@ -287,7 +384,7 @@ export async function sync({ vault, workspace }: App, remote: WebDav, previous: 
         }
         active();
         if (decision.action === "delete") {
-          if (file && local) {
+          if (file) {
             // Recheck the missing side before honoring a decision based on its absence.
             await remote.confirmMissing(path);
             if ((await read(file, path)).hash !== hash) throw new Changed("本机文件已修改，请重新确认删除。");
@@ -309,19 +406,18 @@ export async function sync({ vault, workspace }: App, remote: WebDav, previous: 
             active();
             await remote.remove(path, content.etag);
           }
-          delete result.baseline[path];
+          clearBaseline(path);
           result.resolved.push(path + "（已移入回收区）");
           return;
         }
       }
 
-      if (local && file) {
-        result.baseline[path] = await upload(path, local, undefined, file);
+      if (file) {
+        await upload(path, file, local ?? await read(file, path));
         result.uploaded++;
       } else {
         const content = downloaded ?? await download(path, entry);
         await applyLocal(path, content);
-        result.baseline[path] = { hash: content.hash, etag: content.etag };
         result.downloaded++;
       }
       if (decision?.action === "restore") result.resolved.push(path + "（已恢复）");
@@ -329,36 +425,34 @@ export async function sync({ vault, workspace }: App, remote: WebDav, previous: 
       return;
     }
 
-    if (local.hash === remoteHash) {
-      result.baseline[path] = { hash: local.hash, etag: remoteEtag };
+    if (localHash === remoteHash) {
+      accept(path, localHash!, observedRemote!, file, local ?? { stamp: base?.local });
       return;
     }
 
-    if (local.hash !== base?.hash && remoteHash !== base?.hash && !decision) {
-      result.conflicts.push({ path, localHash: local.hash, remoteHash: remoteHash! });
+    if (localHash !== base?.hash && remoteHash !== base?.hash && !decision) {
+      result.conflicts.push({ path, localHash: localHash!, remoteHash: remoteHash! });
       return;
     }
 
     if (decision?.action === "use-local" || (!decision && remoteHash === base?.hash)) {
-      if (decision && (await read(file, path)).hash !== local.hash) throw new Changed("本机文件已经变化，请重新选择。");
-      result.baseline[path] = await upload(path, local, { etag: remoteEtag }, file);
+      await upload(path, file, local!, observedRemote);
       result.uploaded++;
     } else {
       const content = downloaded ?? await download(path, entry);
-      await applyLocal(path, content, { file, content: local });
-      result.baseline[path] = { hash: content.hash, etag: content.etag };
+      await applyLocal(path, content, { file, content: local! });
       result.downloaded++;
     }
     if (decision) result.resolved.push(path + "（已统一版本）");
   }
 
   const paths = decision ? [decision.path] : [...new Set([...localFiles.keys(), ...remoteFiles.keys(), ...Object.keys(previous)])];
-  await parallel(paths, async path => {
+  await parallel(paths, fileWorkers, async path => {
     try {
       active();
       if (isBlocked(path)) return;
       if (visible(path)) await handle(path);
-      else delete result.baseline[path];
+      else clearBaseline(path);
     } catch (error) {
       result.errors.push(path + " · " + (error instanceof Error ? error.message : String(error)));
     }

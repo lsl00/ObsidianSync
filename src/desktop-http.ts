@@ -1,5 +1,7 @@
 export type HttpResponse = Pick<Response, "status" | "text" | "arrayBuffer"> & {
   etag: string | null;
+  lastModified: string | null;
+  contentLength: string | null;
 };
 
 interface IncomingMessage {
@@ -34,8 +36,12 @@ export function desktopRequest(net: DesktopNet, url: string, method: string, hea
     request.once("abort", aborted);
     request.once("response", response => {
       const status = response.statusCode;
-      // Read only the header used by WebDAV. Other values may contain raw Unicode.
-      const etag = response.headers.etag;
+      // Read only the headers used by WebDAV. Other values may contain raw Unicode.
+      const headers = response.headers;
+      const header = (name: string) => typeof headers[name] === "string" ? headers[name] : null;
+      const etag = header("etag");
+      const lastModified = header("last-modified");
+      const contentLength = header("content-length");
       const chunks: Uint8Array[] = [];
       let length = 0;
       response.once("error", reject);
@@ -52,7 +58,7 @@ export function desktopRequest(net: DesktopNet, url: string, method: string, hea
       response.once("end", () => {
         resolve({
           status,
-          etag: typeof etag === "string" ? etag : null,
+          etag, lastModified, contentLength,
           text: async () => new TextDecoder().decode(readBytes()),
           arrayBuffer: async () => readBytes().buffer,
         });

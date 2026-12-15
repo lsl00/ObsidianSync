@@ -1,19 +1,19 @@
-# webdav sync
+# webdav syncx
 
 Keep your Obsidian notes and attachments in sync across devices using a WebDAV server you choose. Sync on demand or on a schedule, review conflicting versions before replacing either copy, and decide how to handle deletions.
 
 - **Two-way sync** for Markdown notes and other visible files in your vault. The Obsidian configuration directory and hidden paths are excluded.
 - **Conflict review** with a line-by-line diff for UTF-8 text and a version picker for attachments.
 - **Recoverable deletions** with a confirmation step and a local or remote trash folder.
-- **Incremental transfers** that use strong ETags, when available, to skip downloading unchanged files.
+- **Incremental transfers** that skip unchanged files using local file attributes and WebDAV directory metadata. Strong ETags are used when the server provides them.
 
 ## Install
 
 Requires Obsidian 1.13.0 or later and a reachable WebDAV server. The plugin can be enabled on desktop and mobile. See [mobile requirements](#mobile-requirements) for server configuration.
 
-**Community Plugins.** Once listed, open **Settings → Community plugins → Browse**, search for **webdav sync**, then install and enable it.
+**Community Plugins.** Once listed, open **Settings → Community plugins → Browse**, search for **webdav syncx**, then install and enable it.
 
-**Manual installation.** Download `main.js`, `manifest.json`, and `styles.css` and place them in your vault's `.obsidian/plugins/webdav-sync/` directory. If the vault uses a custom Obsidian configuration directory, use its `plugins/webdav-sync/` subdirectory. Reload Obsidian and enable the plugin under **Community plugins**. [GitHub Releases](https://github.com/lsl00/ObsidianSync/releases)
+**Manual installation.** Download `main.js`, `manifest.json`, and `styles.css` and place them in your vault's `.obsidian/plugins/webdav-syncx/` directory. If the vault uses a custom Obsidian configuration directory, use its `plugins/webdav-syncx/` subdirectory. Reload Obsidian and enable the plugin under **Community plugins**. [GitHub Releases](https://github.com/lsl00/ObsidianSync/releases)
 
 ## Set up sync
 
@@ -58,11 +58,11 @@ Mobile requests run through Obsidian's WebView. For cross-origin access, your se
 
 ### Downloads on an unchanged vault
 
-If the server provides no usable strong ETag, the plugin may download a file to compare its content even when it appears unchanged. If sync fails for a specific file or path, open the sync results to see the error, then review that path before retrying.
+Each device compares its local file attributes and the server's directory metadata with their own last synced values. With no strong ETag, the server's last-modified time and file size determine which remote files need a content check. An edit that preserves both can be missed. Run **完整内容校验并同步** (Verify all file contents and sync) to compare both copies from scratch. Servers that supply neither usable ETags nor a timestamp and size require downloads for content comparison. An upgrade may need one sync to populate the new metadata.
 
-## Upgrade from `webdav-vault-sync`
+## Upgrade from a previous plugin ID
 
-Disable the old plugin first. In the same vault, copy `data.json` from `plugins/webdav-vault-sync/` to `plugins/webdav-sync/` under the Obsidian configuration directory before enabling the new plugin. This preserves the settings and sync history. A previously configured full WebDAV folder URL becomes the base URL with an empty storage path.
+Disable the old plugin first. In the same vault, copy `data.json` from the old plugin directory (`plugins/webdav-vault-sync/` or `plugins/webdav-sync/`) to `plugins/webdav-syncx/` under the Obsidian configuration directory before enabling the new plugin. This preserves the settings and sync history. A previously configured full WebDAV folder URL becomes the base URL with an empty storage path.
 
 ## Develop and report issues
 

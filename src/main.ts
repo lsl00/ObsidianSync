@@ -1,6 +1,6 @@
-import { Modal, Notice, Plugin, PluginSettingTab, Setting } from "obsidian";
+import { Modal, Notice, Plugin, PluginSettingTab, Setting, TFile, TFolder, Vault, type TAbstractFile } from "obsidian";
 import { diffLines } from "diff";
-import { preview, sync, type Baseline, type Decision, type PendingConflict, type Result } from "./sync";
+import { LocalChanges, preview, sync, type Baseline, type Decision, type PendingConflict, type Result } from "./sync";
 import { endpoint, storagePath, WebDav, type Capabilities } from "./webdav";
 
 interface Configuration {
@@ -32,6 +32,7 @@ export default class WebDavSyncPlugin extends Plugin {
   private capabilities: Capabilities = {};
   private statusModal?: StatusModal;
   private syncNotice?: Notice;
+  private readonly changes = new LocalChanges();
 
   async onload(): Promise<void> {
     const saved = await this.loadData() as Saved | null;
@@ -49,7 +50,18 @@ export default class WebDavSyncPlugin extends Plugin {
     this.addSettingTab(new ConnectionSettings(this));
     this.addRibbonIcon("refresh-cw", "WebDAV 同步", () => void this.run());
     this.addCommand({ id: "sync", name: "立即同步", callback: () => void this.run() });
+    this.addCommand({ id: "full-sync", name: "完整内容校验并同步", callback: () => void this.run(false, undefined, true) });
     this.addCommand({ id: "status", name: "查看同步结果和待处理文件", callback: () => this.showStatus() });
+    const mark = (file: TAbstractFile) => {
+      if (file instanceof TFile) this.changes.mark(file);
+    };
+    this.registerEvent(this.app.vault.on("create", mark));
+    this.registerEvent(this.app.vault.on("modify", mark));
+    this.registerEvent(this.app.vault.on("rename", file => {
+      if (file instanceof TFolder) Vault.recurseChildren(file, mark);
+      else mark(file);
+    }));
+    this.registerEvent(this.app.vault.on("delete", mark));
     this.registerInterval(window.setInterval(() => {
       if (Date.now() >= this.nextRun && !this.running) void this.run(true);
     }, 30_000));
@@ -137,7 +149,7 @@ export default class WebDavSyncPlugin extends Plugin {
     }
   }
 
-  async run(automatic = false, decision?: Decision): Promise<void> {
+  async run(automatic = false, decision?: Decision, full = false): Promise<void> {
     if (this.running) {
       if (!automatic) new Notice("已有 WebDAV 操作正在运行。");
       return;
@@ -149,12 +161,15 @@ export default class WebDavSyncPlugin extends Plugin {
       const scope = JSON.stringify([client.rootUrl, this.data.configuration.username]);
       const stored = this.data.state;
       const baseline = Object.assign(Object.create(null) as Record<string, Baseline>, stored?.scope === scope ? stored.files : {});
-      const result = await sync(this.app, client, baseline, this.active, decision);
+      const result = await sync(this.app, client, baseline, this.active, { decision, full, changes: this.changes });
       this.active();
-      const data = { ...this.data, state: { scope, files: result.baseline } };
-      await this.saveData(data);
-      this.active();
-      this.data = data;
+      if (result.baseline !== baseline || stored?.scope !== scope) {
+        const data = { ...this.data, state: { scope, files: result.baseline } };
+        await this.saveData(data);
+        this.active();
+        this.data = data;
+      }
+      this.changes.acknowledge(result.checked);
       if (decision && this.last) {
         result.conflicts.push(...this.last.conflicts.filter(item => item.path !== decision.path || result.errors.length));
         result.deletions.push(...this.last.deletions.filter(item => item.path !== decision.path || result.errors.length));
