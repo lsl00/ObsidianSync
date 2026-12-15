@@ -1,3 +1,5 @@
+import { Platform } from "obsidian";
+
 declare const require: (name: "electron") => { remote?: { net?: { fetch?: typeof fetch } } };
 
 const DAV = "DAV:";
@@ -64,7 +66,7 @@ function status(node: Element): number {
 }
 
 export class WebDav {
-  private readonly net = require("electron").remote?.net;
+  private readonly net = Platform.isDesktopApp ? require("electron").remote?.net : undefined;
   private readonly authorization: Record<string, string>;
   private readonly folders = new Map<string, Promise<void>>();
   private writes?: Promise<void>;
@@ -97,15 +99,22 @@ export class WebDav {
   private async request(method: string, path: string, headers: Record<string, string> = {},
     body?: string | ArrayBuffer, folder = false, base = this.root): Promise<Response> {
     const net = this.net;
-    if (!net?.fetch) throw new Error("当前 Obsidian 安装程序不支持 WebDAV 的安全网络请求，请更新桌面安装程序。");
+    if (Platform.isDesktopApp && !net?.fetch) {
+      throw new Error("当前 Obsidian 安装程序不支持 WebDAV 的安全网络请求，请更新桌面安装程序。");
+    }
     try {
-      return await net.fetch(this.url(path, folder, base), {
+      const url = this.url(path, folder, base);
+      const options: RequestInit = {
         method, headers: { ...this.authorization, ...headers }, body,
         cache: "no-store", credentials: "omit", redirect: "error",
-      });
+      };
+      return await (net?.fetch ? net.fetch(url, options) : fetch(url, options));
     } catch (error) {
       if (error instanceof Error && /redirect/i.test(error.message)) {
         throw new Error(`WebDAV ${method} 遇到重定向（${path || "根目录"}），请填写最终的 WebDAV 地址。`);
+      }
+      if (!Platform.isDesktopApp) {
+        throw new Error(`WebDAV ${method} 请求失败（${path || "根目录"}）。请检查网络、最终 URL 和服务器的 CORS 设置。`);
       }
       throw new Error(`WebDAV ${method} 网络请求失败（${path || "根目录"}）`);
     }

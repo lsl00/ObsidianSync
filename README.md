@@ -1,6 +1,6 @@
 # webdav sync
 
-Obsidian 桌面端的 WebDAV 双向同步插件。支持 Markdown 笔记、普通文件和附件。同步的范围是 vault 内可见文件，自动排除 Obsidian 配置目录和隐藏路径。
+Obsidian 的 WebDAV 双向同步插件，可在桌面端和移动端启用。同步范围包括 vault 内的可见文件，自动排除 Obsidian 配置目录和隐藏路径。
 
 ## 构建与安装
 
@@ -9,13 +9,17 @@ npm ci
 npm run build
 ```
 
-将 `main.js`、`manifest.json`、`styles.css` 复制到目标 vault 的 `.obsidian/plugins/webdav-vault-sync/`。如果 vault 使用自定义配置目录，请在该目录下建立 `plugins/webdav-vault-sync/`。重启 Obsidian，在 **第三方插件** 中启用 **webdav sync**。
+将 `main.js`、`manifest.json`、`styles.css` 复制到目标 vault 的 `.obsidian/plugins/webdav-sync/`。如果 vault 使用自定义配置目录，请在该目录下建立 `plugins/webdav-sync/`。重启 Obsidian，在 **第三方插件** 中启用 **webdav sync**。
+
+从旧 ID 升级时，先禁用旧插件，再将原插件目录 `webdav-vault-sync` 中的 `data.json` 复制到同一 vault 的新目录 `webdav-sync`，即可沿用已有设置和同步记录。
 
 在插件设置中分别填写 **WebDAV 服务器地址** 和 **存放路径**。例如服务器地址可以填 `https://example.com/dav/`，存放路径可以填 `Obsidian/工作笔记`。存放路径默认使用当前 vault 的名称，留空则使用服务器地址对应的目录。测试连接或同步时，插件会逐级创建缺失的存放目录。各设备应配置同一个远端目录。
 
 填写用户名和密码并保存后，点击 **测试已保存的连接**，再通过工具栏或命令面板运行 **立即同步**。需要定时同步时，可设置分钟间隔。旧版的完整 WebDAV URL 会保留在服务器地址中，存放路径留空，继续使用原来的远端目录。
 
 插件使用 HTTP Basic 认证，密码保存在 Obsidian SecretStorage。服务器地址支持 HTTP 和 HTTPS。HTTP 连接上的凭据和同步内容以明文传输。请填写可以直接访问的最终 WebDAV 地址，插件会拒绝 HTTP 重定向。
+
+移动端通过 Obsidian 的 WebView 连接服务器。跨域时，服务器需要允许 WebView 的请求来源，响应 `OPTIONS` 预检，并允许 `PROPFIND`、`MKCOL`、`GET`、`HEAD`、`PUT` 和 `DELETE`。还需允许请求头 `Authorization`、`Content-Type`、`Depth`、`If-Match` 和 `If-None-Match`，并通过 `Access-Control-Expose-Headers` 暴露响应头 `ETag`。移动系统或 WebView 可能额外拦截明文 HTTP。
 
 设置中的 **强制条件写入** 默认关闭。关闭时，连接测试会检查同步目录能否枚举，上传和远端删除直接执行。两台设备同时写入同一路径时，后到的操作可能覆盖或删除先到的版本。开启后，插件在临时目录中探测服务器的强 ETag 和条件写入支持，确认删除远端文件时会额外探测条件删除。
 

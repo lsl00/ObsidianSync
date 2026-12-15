@@ -98,7 +98,7 @@ export default class WebDavSyncPlugin extends Plugin {
     const targetChanged = connectionChanged || old.remotePath !== remotePath;
     const credentialsChanged = connectionChanged || clear || Boolean(password);
     let secretId = old.secretId;
-    if (credentialsChanged) secretId = !clear && password ? "webdav-vault-sync-" + crypto.randomUUID() : "";
+    if (credentialsChanged) secretId = !clear && password ? this.manifest.id + "-" + crypto.randomUUID() : "";
     const configuration = { serverUrl, remotePath, username, secretId, intervalMinutes, requireConditionalWrites };
     const data = { ...this.data, configuration };
     this.running = true;

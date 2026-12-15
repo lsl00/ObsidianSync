@@ -24,11 +24,14 @@ const { outputFiles: [bundle] } = await build({
 });
 
 const modules = {
-  obsidian: { TFile, TFolder, TextFileView },
+  obsidian: { TFile, TFolder, TextFileView, Platform: { isDesktopApp: true } },
   electron: { remote: { net: { fetch } } },
 };
 const module = { exports: {} };
-compileFunction(bundle.text, ["module", "require"])(module, name => modules[name]);
+compileFunction(bundle.text, ["module", "require"])(module, name => {
+  if (name === "electron") assert(modules.obsidian.Platform.isDesktopApp);
+  return modules[name];
+});
 const { sync, WebDav } = module.exports;
 
 const bytes = value => new TextEncoder().encode(value).buffer;
@@ -107,4 +110,27 @@ test("WebDAV fails a redirect without forwarding credentials or payload", async 
 
   await assert.rejects(dav.put("note.md", bytes("note")), /网络请求失败|重定向/);
   assert.equal(redirected, false);
+});
+
+test("mobile transport uses fetch and preserves binary content", async t => {
+  const payload = Uint8Array.of(0, 255, 4);
+  const server = createServer((request, response) => {
+    const options = { ETag: '"version"' };
+    if (request.url === "/redirect") {
+      response.writeHead(307, { Location: "/note.bin" }).end();
+    } else {
+      response.writeHead(200, options).end(payload);
+    }
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const platform = modules.obsidian.Platform;
+  platform.isDesktopApp = false;
+  t.after(() => { platform.isDesktopApp = true; });
+  const dav = new WebDav(new URL(`http://127.0.0.1:${server.address().port}/`), "", "", "", {}, false, active);
+
+  const file = await dav.get("note.bin");
+  assert.deepEqual(new Uint8Array(file.bytes), payload);
+  assert.equal(file.etag, '"version"');
+  await assert.rejects(dav.get("redirect"), /请求失败|重定向/);
 });
