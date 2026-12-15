@@ -1,6 +1,7 @@
 import { Platform } from "obsidian";
+import { desktopRequest, type DesktopNet, type HttpResponse } from "./desktop-http";
 
-declare const require: (name: "electron") => { remote?: { net?: { fetch?: typeof fetch } } };
+declare const require: (name: "electron") => { remote?: { net?: DesktopNet } };
 
 const DAV = "DAV:";
 const properties = '<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/></d:prop></d:propfind>';
@@ -97,18 +98,23 @@ export class WebDav {
   }
 
   private async request(method: string, path: string, headers: Record<string, string> = {},
-    body?: string | ArrayBuffer, folder = false, base = this.root): Promise<Response> {
+    body?: string | ArrayBuffer, folder = false, base = this.root): Promise<HttpResponse> {
     const net = this.net;
-    if (Platform.isDesktopApp && !net?.fetch) {
+    if (Platform.isDesktopApp && !net?.request) {
       throw new Error("当前 Obsidian 安装程序不支持 WebDAV 的安全网络请求，请更新桌面安装程序。");
     }
     try {
       const url = this.url(path, folder, base);
-      const options: RequestInit = {
-        method, headers: { ...this.authorization, ...headers }, body,
+      const requestHeaders = { ...this.authorization, ...headers };
+      if (net) return await desktopRequest(net, url, method, requestHeaders, body);
+      const response = await fetch(url, {
+        method, headers: requestHeaders, body,
         cache: "no-store", credentials: "omit", redirect: "error",
+      });
+      return {
+        status: response.status, etag: response.headers.get("etag"),
+        text: () => response.text(), arrayBuffer: () => response.arrayBuffer(),
       };
-      return await (net?.fetch ? net.fetch(url, options) : fetch(url, options));
     } catch (error) {
       if (error instanceof Error && /redirect/i.test(error.message)) {
         throw new Error(`WebDAV ${method} 遇到重定向（${path || "根目录"}），请填写最终的 WebDAV 地址。`);
@@ -120,7 +126,7 @@ export class WebDav {
     }
   }
 
-  private expect(response: Response, allowed: number[], operation: string, path: string): void {
+  private expect(response: HttpResponse, allowed: number[], operation: string, path: string): void {
     if (allowed.includes(response.status)) return;
     if (response.status === 412 || response.status === 404) {
       throw new Changed(`远端状态已改变（${operation} ${path || "根目录"}，HTTP ${response.status}）`);
@@ -139,18 +145,18 @@ export class WebDav {
     return entries;
   }
 
-  private find(path: string, depth: "0" | "1", base = this.root, folder = true): Promise<Response> {
+  private find(path: string, depth: "0" | "1", base = this.root, folder = true): Promise<HttpResponse> {
     return this.request("PROPFIND", path, { Depth: depth, "Content-Type": "application/xml" }, properties, folder, base);
   }
 
-  private async readListing(response: Response, folder: string, base: URL): Promise<RemoteEntry[]> {
+  private async readListing(response: HttpResponse, folder: string, base: URL): Promise<RemoteEntry[]> {
     const entries = await this.readEntries(response, folder, base);
     if (!entries.get(folder)?.folder) throw new Error(`WebDAV 响应缺少被查询的目录（${folder || "根目录"}）。`);
     entries.delete(folder);
     return [...entries.values()];
   }
 
-  private async readEntries(response: Response, requested: string, base: URL): Promise<Map<string, RemoteEntry>> {
+  private async readEntries(response: HttpResponse, requested: string, base: URL): Promise<Map<string, RemoteEntry>> {
     this.expect(response, [207], "PROPFIND", requested);
     const xml = new DOMParser().parseFromString(await response.text(), "application/xml");
     const root = xml.documentElement;
@@ -225,13 +231,18 @@ export class WebDav {
     const response = await this.request("GET", path, { "If-None-Match": previousEtag });
     if (response.status === 304) {
       // If-None-Match uses weak comparison, so confirm the server still reports the same strong tag.
-      if (strong(response.headers.get("etag")) === previousEtag) return;
+      const observed = strong(response.etag);
+      if (observed === previousEtag) return;
+      if (!observed) {
+        const metadata = await this.request("HEAD", path);
+        if (metadata.status === 200 && strong(metadata.etag) === previousEtag) return;
+      }
       return this.get(path, listedEtag);
     }
     return this.downloadedContent(response, path, listedEtag);
   }
 
-  private async downloadedContent(response: Response, path: string, listedEtag?: string): Promise<RemoteContent> {
+  private async downloadedContent(response: HttpResponse, path: string, listedEtag?: string): Promise<RemoteContent> {
     const content = await this.readContent(response, path, this.requireConditionalWrites ? listedEtag : undefined);
     if (content.etag || !listedEtag) return content;
 
@@ -252,9 +263,9 @@ export class WebDav {
     return this.readContent(response, path);
   }
 
-  private async readContent(response: Response, path: string, etag?: string): Promise<RemoteContent> {
+  private async readContent(response: HttpResponse, path: string, etag?: string): Promise<RemoteContent> {
     this.expect(response, [200], "GET", path);
-    const observed = strong(response.headers.get("etag"));
+    const observed = strong(response.etag);
     if (etag && observed !== etag) throw new Changed(`远端 ETag 已改变（${path}）`);
     return { bytes: await response.arrayBuffer(), etag: observed };
   }
@@ -351,7 +362,7 @@ export class WebDav {
     beforeWrite?.();
     const response = await this.request("PUT", path, headers, bytes);
     this.expect(response, [200, 201, 204], "PUT", path);
-    return strong(response.headers.get("etag"));
+    return strong(response.etag);
   }
 }
 

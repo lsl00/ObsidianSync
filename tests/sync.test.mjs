@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { createServer } from "node:http";
+import { EventEmitter } from "node:events";
+import { createServer, request } from "node:http";
 import test from "node:test";
 import { compileFunction } from "node:vm";
 import { build } from "esbuild";
@@ -25,7 +26,12 @@ const { outputFiles: [bundle] } = await build({
 
 const modules = {
   obsidian: { TFile, TFolder, TextFileView, Platform: { isDesktopApp: true } },
-  electron: { remote: { net: { fetch } } },
+  electron: { remote: { net: {
+    request(options) {
+      assert.equal(options.redirect, "error");
+      return request(options.url, options);
+    },
+  } } },
 };
 const module = { exports: {} };
 compileFunction(bundle.text, ["module", "require"])(module, name => {
@@ -108,8 +114,49 @@ test("WebDAV fails a redirect without forwarding credentials or payload", async 
   const root = new URL(`http://127.0.0.1:${server.address().port}/`);
   const dav = new WebDav(root, "", "fixture", "placeholder", {}, false, active);
 
-  await assert.rejects(dav.put("note.md", bytes("note")), /网络请求失败|重定向/);
+  await assert.rejects(dav.put("note.md", bytes("note")), /HTTP 307|网络请求失败|重定向/);
   assert.equal(redirected, false);
+});
+
+test("desktop WebDAV downloads binary data with a Unicode filename response header", async t => {
+  const net = modules.electron.remote.net;
+  const original = net.request;
+  t.after(() => { net.request = original; });
+  net.request = () => {
+    const client = new EventEmitter();
+    client.end = () => queueMicrotask(() => {
+      const response = Object.assign(new EventEmitter(), {
+        statusCode: 200,
+        headers: { etag: '"version"', "content-disposition": 'inline; filename="练习.bin"' },
+      });
+      client.emit("response", response);
+      response.emit("data", Uint8Array.of(0, 255));
+      response.emit("data", Uint8Array.of(128, 1));
+      response.emit("end");
+    });
+    return client;
+  };
+
+  const dav = new WebDav(new URL("http://127.0.0.1/"), "", "", "", {}, false, active);
+  const file = await dav.get("练习.bin");
+  assert.deepEqual(new Uint8Array(file.bytes), Uint8Array.of(0, 255, 128, 1));
+  assert.equal(file.etag, '"version"');
+});
+
+test("a 304 without an ETag can confirm unchanged content without downloading the body", async t => {
+  const methods = [];
+  const server = createServer((req, res) => {
+    methods.push(req.method);
+    if (req.method === "HEAD") res.writeHead(200, { ETag: '"same"' }).end();
+    else if (req.headers["if-none-match"] === '"same"') res.writeHead(304).end();
+    else res.writeHead(200).end("unnecessary transfer");
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const dav = new WebDav(new URL(`http://127.0.0.1:${server.address().port}/`), "", "", "", {}, false, active);
+
+  assert.equal(await dav.getIfChanged("note.bin", '"same"'), undefined);
+  assert.deepEqual(methods, ["GET", "HEAD"]);
 });
 
 test("mobile transport uses fetch and preserves binary content", async t => {
