@@ -1,36 +1,118 @@
 # webdav sync
 
-Obsidian 的 WebDAV 双向同步插件，可在桌面端和移动端启用。同步范围包括 vault 内的可见文件，自动排除 Obsidian 配置目录和隐藏路径。
+Keep your Obsidian notes and attachments in sync across devices using a WebDAV server you choose. Sync on demand or on a schedule, review conflicting versions before replacing either copy, and decide how to handle deletions.
 
-## 构建与安装
+- **Two-way sync** for Markdown notes and other visible files in your vault. The Obsidian configuration directory and hidden paths are excluded.
+- **Conflict review** with a line-by-line diff for UTF-8 text and a version picker for attachments.
+- **Recoverable deletions** with a confirmation step and a local or remote trash folder.
+- **Incremental transfers** that use strong ETags, when available, to skip downloading unchanged files.
+
+## Install
+
+Requires Obsidian 1.13.0 or later and a reachable WebDAV server. The plugin can be enabled on desktop and mobile. See [mobile requirements](#mobile-requirements) for server configuration.
+
+**Community Plugins.** Once listed, open **Settings → Community plugins → Browse**, search for **webdav sync**, then install and enable it.
+
+**Manual installation.** Download `main.js`, `manifest.json`, and `styles.css` and place them in your vault's `.obsidian/plugins/webdav-sync/` directory. If the vault uses a custom Obsidian configuration directory, use its `plugins/webdav-sync/` subdirectory. Reload Obsidian and enable the plugin under **Community plugins**. [GitHub Releases](https://github.com/lsl00/ObsidianSync/releases)
+
+## Set up sync
+
+The plugin currently uses Chinese labels. Use the labels below to find each setting.
+
+| Setting | What to enter |
+| --- | --- |
+| **WebDAV 服务器地址** | Your WebDAV base URL, such as `https://example.com/dav/`. Use the final URL served by your provider. The plugin rejects HTTP redirects. |
+| **存放路径** | The folder relative to the base URL, such as `Obsidian/Work Notes`. It defaults to the vault name. Leave it blank to use the base directory. Missing folders are created when testing or running sync. |
+| **用户名** and **密码** | Your server's username and password, if required. |
+| **自动同步间隔** | The interval in minutes. Leave it at `0` for manual sync. |
+
+1. Use the same dedicated WebDAV folder on every device that syncs this vault.
+2. Select **保存设置** (Save settings), then **测试已保存的连接** (Test saved connection).
+3. Use the ribbon button or run **立即同步** (Sync now) from the command palette. Open **查看同步结果和待处理文件** (View sync results and pending files) to review conflicts, deletions, or errors.
+
+## Conflicts and deletions
+
+| Situation | What happens |
+| --- | --- |
+| Both sides edit the same file, or the first sync finds different files at the same path | Sync leaves both versions in place. For text, review the diff. For a binary file, choose the version directly. Choose the local or remote version to use on both sides. |
+| One side deletes a file and the other still has the last synced version | Choose whether to restore the missing copy or move the remaining copy to trash. |
+| One side deletes a file and the other edits it | Sync keeps the edited version and restores the missing copy. |
+
+Local trash is in `.trash/` inside the vault. Remote trash is under `.webdav-vault-sync-trash/<record ID>/<original path>` in the configured WebDAV folder. You can copy files back from either location. Renames are handled as a new path and a deletion at the old path, so the old path may appear in the pending-deletion list.
+
+A file with unsaved editor changes is skipped when an operation would modify or upload it. Save the file and run sync again.
+
+### Concurrent writes
+
+**强制条件写入** (Require conditional writes) is off by default for server compatibility. With it off, simultaneous operations on the same path can overwrite or delete a version that another device just wrote. Enable it if your server supports strong ETags and conditional requests. The plugin tests that support in a temporary remote directory before writing user files.
+
+## Network and privacy
+
+The plugin connects to the WebDAV endpoint you configure to list, download, upload, and delete vault files. It sends no telemetry. It uses HTTP Basic authentication when credentials are configured and stores the password in Obsidian SecretStorage. Each device keeps its sync history locally in the plugin's vault data.
+
+Use HTTPS to encrypt traffic in transit. HTTP sends both credentials and file contents without transport encryption. Your WebDAV server receives the original file contents.
+
+### Mobile requirements
+
+Mobile requests run through Obsidian's WebView. For cross-origin access, your server must allow the WebView origin, respond to `OPTIONS` preflight requests, and allow `PROPFIND`, `MKCOL`, `GET`, `HEAD`, `PUT`, and `DELETE`. Allow the `Authorization`, `Content-Type`, `Depth`, `If-Match`, and `If-None-Match` request headers. Expose the `ETag` response header with `Access-Control-Expose-Headers` so sync can read it. The mobile OS or WebView may block plain HTTP.
+
+### Downloads on an unchanged vault
+
+If the server provides no usable strong ETag, the plugin may download a file to compare its content even when it appears unchanged. If sync fails for a specific file or path, open the sync results to see the error, then review that path before retrying.
+
+## Upgrade from `webdav-vault-sync`
+
+Disable the old plugin first. In the same vault, copy `data.json` from `plugins/webdav-vault-sync/` to `plugins/webdav-sync/` under the Obsidian configuration directory before enabling the new plugin. This preserves the settings and sync history. A previously configured full WebDAV folder URL becomes the base URL with an empty storage path.
+
+## Develop and report issues
 
 ```sh
 npm ci
+npm test
 npm run build
 ```
 
-将 `main.js`、`manifest.json`、`styles.css` 复制到目标 vault 的 `.obsidian/plugins/webdav-sync/`。如果 vault 使用自定义配置目录，请在该目录下建立 `plugins/webdav-sync/`。重启 Obsidian，在 **第三方插件** 中启用 **webdav sync**。
+The build writes `main.js` to the repository root. For testing in a vault, install it with `manifest.json` and `styles.css` as described above.
 
-从旧 ID 升级时，先禁用旧插件，再将原插件目录 `webdav-vault-sync` 中的 `data.json` 复制到同一 vault 的新目录 `webdav-sync`，即可沿用已有设置和同步记录。
+When reporting a bug, include your Obsidian version, platform, WebDAV server, and the relevant sync error. Remove credentials and private file paths before posting. [GitHub Issues](https://github.com/lsl00/ObsidianSync/issues)
 
-在插件设置中分别填写 **WebDAV 服务器地址** 和 **存放路径**。例如服务器地址可以填 `https://example.com/dav/`，存放路径可以填 `Obsidian/工作笔记`。存放路径默认使用当前 vault 的名称，留空则使用服务器地址对应的目录。测试连接或同步时，插件会逐级创建缺失的存放目录。各设备应配置同一个远端目录。
+## Third-party software
 
-填写用户名和密码并保存后，点击 **测试已保存的连接**，再通过工具栏或命令面板运行 **立即同步**。需要定时同步时，可设置分钟间隔。旧版的完整 WebDAV URL 会保留在服务器地址中，存放路径留空，继续使用原来的远端目录。
+The plugin bundles the `diff` library for text comparisons.
 
-插件使用 HTTP Basic 认证，密码保存在 Obsidian SecretStorage。服务器地址支持 HTTP 和 HTTPS。HTTP 连接上的凭据和同步内容以明文传输。请填写可以直接访问的最终 WebDAV 地址，插件会拒绝 HTTP 重定向。
+<details>
+<summary>BSD 3-Clause license for diff</summary>
 
-移动端通过 Obsidian 的 WebView 连接服务器。跨域时，服务器需要允许 WebView 的请求来源，响应 `OPTIONS` 预检，并允许 `PROPFIND`、`MKCOL`、`GET`、`HEAD`、`PUT` 和 `DELETE`。还需允许请求头 `Authorization`、`Content-Type`、`Depth`、`If-Match` 和 `If-None-Match`，并通过 `Access-Control-Expose-Headers` 暴露响应头 `ETag`。移动系统或 WebView 可能额外拦截明文 HTTP。
+```text
+BSD 3-Clause License
 
-设置中的 **强制条件写入** 默认关闭。关闭时，连接测试会检查同步目录能否枚举，上传和远端删除直接执行。两台设备同时写入同一路径时，后到的操作可能覆盖或删除先到的版本。开启后，插件在临时目录中探测服务器的强 ETag 和条件写入支持，确认删除远端文件时会额外探测条件删除。
+Copyright (c) 2009-2015, Kevin Decker <kpdecker@gmail.com>
+All rights reserved.
 
-## 冲突与删除
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
 
-在命令面板打开 **查看同步结果和待处理文件**。
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
 
-- 文本冲突显示逐行差异。二进制文件只显示版本选择。选择本机版或远端版后，插件核对两端版本，再让两端采用选中的版本。首次同步发现同路径、不同内容时也走这一流程。文本预览要求 UTF-8，常见二进制扩展名直接按二进制处理。
-- 一端删除文件、另一端仍保留上次同步的版本时，可以恢复缺失端，或将剩余版本移入回收区。本机回收区是 vault 的 `.trash/`。远端回收区是同步根目录下的 `.webdav-vault-sync-trash/<记录 ID>/<原路径>`，可以手动取回文件。
-- 一端删除、另一端编辑时，插件会保留编辑，将它同步回缺失端。重命名按新路径和旧路径分别处理，旧路径的删除仍需确认。
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
 
-每次同步会枚举目录并计算本机文件的内容哈希。目录提供的强 ETag 与基线一致时会跳过下载。目录无法确认版本时，插件可以用已保存的强 ETag 发起条件读取，远端确认版本未变时只返回状态和响应头。服务器没有可用的强 ETag 时，插件仍需要下载正文比较内容。文件任务最多四个并行。Markdown 覆盖使用 Obsidian 的 `Vault.process` 校验当前正文。二进制覆盖会在写入前重读校验，外部程序在校验与写入之间改动文件仍有竞态。
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
 
-同步准备改动文件时，如果对应编辑器里有未保存的修改，当前文件会留待下一次同步处理。文件名或目录路径冲突会出现在同步结果里，同步仍会处理其他路径。
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+</details>
